@@ -223,4 +223,27 @@ describe("announce", () => {
       tracker.dispose();
     }
   });
+
+  it("should handle update announces as periodic announces", () => {
+    const tracker = new FastTracker<{}>(undefined, () => {});
+    const update = {
+      action: "announce",
+      event: "update",
+      info_hash: "swarm1",
+      peer_id: "peer",
+      left: 0,
+      numwant: 10,
+      offers: [],
+    };
+
+    try {
+      // The reference tracker's name for a periodic announce; the first one adds the peer.
+      expect(() => tracker.processMessage(update, {})).not.to.throw();
+      const swarm = tracker.swarms.get("swarm1");
+      expect(swarm?.peers.map((p) => p.peerId)).to.deep.equal(["peer"]);
+      expect(swarm?.completedCount).to.equal(1);
+    } finally {
+      tracker.dispose();
+    }
+  });
 });

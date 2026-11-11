@@ -500,9 +500,10 @@ export class FastTracker<
     if (action === "announce") {
       const { event } = json;
       // "paused" (BEP 21): a partial seed (finished, but not every file) sends it on every
-      // announce (libtorrent, also over WebSocket; Transmission). Like the reference
-      // bittorrent-tracker, it is a periodic announce.
-      if (event === undefined || event === "paused") {
+      // announce (libtorrent, also over WebSocket; Transmission). "update": the reference
+      // bittorrent-tracker's name for a periodic announce (BEP 15 event 0), sent literally by
+      // some third-party clients. Like the reference tracker, both are periodic announces.
+      if (event === undefined || event === "paused" || event === "update") {
         if (json.answer === undefined) {
           this.processAnnounce(json, connection);
         } else {
