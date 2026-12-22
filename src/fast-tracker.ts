@@ -26,6 +26,7 @@ const debugEnabled = debug.enabled;
 interface Swarm<ConnectionContext> {
   infoHash: string;
   completedCount: number;
+  incompleteCount: number;
   peers: PeerContext<ConnectionContext>[];
 }
 
@@ -356,6 +357,7 @@ export class FastTracker<
       swarm = {
         infoHash,
         completedCount: 0,
+        incompleteCount: 0,
         peers: [],
       };
 
@@ -373,7 +375,26 @@ export class FastTracker<
     swarm.peers.push(peer);
     if (isPeerCompleted) {
       swarm.completedCount++;
+    } else {
+      this.swapSwarmPeers(swarm, swarm.incompleteCount, swarm.peers.length - 1);
+      swarm.incompleteCount++;
     }
+  }
+
+  private swapSwarmPeers(
+    swarm: Swarm<ConnectionContext>,
+    a: number,
+    b: number,
+  ) {
+    if (a === b) return;
+    const peerA = swarm.peers[a];
+    const peerB = swarm.peers[b];
+    swarm.peers[a] = peerB;
+    swarm.peers[b] = peerA;
+    const nodeA = findSwarmOnPeer(peerA, swarm);
+    const nodeB = findSwarmOnPeer(peerB, swarm);
+    if (nodeA !== undefined) nodeA.swarmIndex = b;
+    if (nodeB !== undefined) nodeB.swarmIndex = a;
   }
 
   private removePeerFromSwarm(
@@ -382,19 +403,14 @@ export class FastTracker<
   ) {
     if (node.isCompleted) {
       swarm.completedCount--;
+    } else {
+      swarm.incompleteCount--;
+      this.swapSwarmPeers(swarm, node.swarmIndex, swarm.incompleteCount);
     }
 
-    const { swarmIndex } = node;
-
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    const lastPeer = swarm.peers.pop()!;
-    if (swarmIndex < swarm.peers.length) {
-      swarm.peers[swarmIndex] = lastPeer;
-      const lastPeerNode = findSwarmOnPeer(lastPeer, swarm);
-      if (lastPeerNode !== undefined) {
-        lastPeerNode.swarmIndex = swarmIndex;
-      }
-    }
+    const index = node.isCompleted ? node.swarmIndex : swarm.incompleteCount;
+    this.swapSwarmPeers(swarm, index, swarm.peers.length - 1);
+    swarm.peers.pop();
 
     if (swarm.peers.length === 0) {
       if (debugEnabled) {
@@ -412,6 +428,8 @@ export class FastTracker<
     node: SwarmOnPeer<ConnectionContext>,
   ) {
     if (!node.isCompleted) {
+      swarm.incompleteCount--;
+      this.swapSwarmPeers(swarm, node.swarmIndex, swarm.incompleteCount);
       node.isCompleted = true;
       swarm.completedCount++;
     }
@@ -560,7 +578,7 @@ export class FastTracker<
       throw new TrackerError("announce: peer_id field is missing or wrong");
     }
     let swarm: Swarm<ConnectionContext> | undefined;
-    const isPeerCompleted = completed || json.left === 0;
+    const isPeerCompleted = completed || (json.event !== "paused" && json.left === 0);
 
     let peer = this.#peers.get(peerId);
 
@@ -618,13 +636,23 @@ export class FastTracker<
 
     this.#sendMessage(reusableAnnounceMessage, connection);
 
-    this.sendOffersToPeers(json, swarm.peers, peer, infoHash);
+    const swarmNode = findSwarmOnPeer(peer, swarm);
+    this.sendOffersToPeers(
+      json,
+      swarm.peers,
+      swarm.incompleteCount,
+      peer,
+      swarmNode?.isCompleted ?? isPeerCompleted,
+      infoHash,
+    );
   }
 
   private sendOffersToPeers(
     json: UnknownObject,
     peers: readonly PeerContext<ConnectionContext>[],
+    incompleteCount: number,
     peer: PeerContext<ConnectionContext>,
+    isPeerCompleted: boolean,
     infoHash: string,
   ): void {
     if (peers.length <= 1) {
@@ -643,7 +671,8 @@ export class FastTracker<
       return;
     }
 
-    const countPeersToSend = peers.length - 1;
+    const poolSize = isPeerCompleted ? incompleteCount : peers.length;
+    const countPeersToSend = poolSize - (isPeerCompleted ? 0 : 1);
     const countOffersToSend = Math.min(
       countPeersToSend,
       offers.length,
@@ -655,7 +684,7 @@ export class FastTracker<
       // we have offers for all the peers from the swarm - send offers to all
       let offerIdx = 0;
       // eslint-disable-next-line @typescript-eslint/prefer-for-of
-      for (let i = 0; i < peers.length; i++) {
+      for (let i = 0; i < poolSize; i++) {
         const toPeer = peers[i];
         if (toPeer !== peer) {
           this.#sendMessage(
@@ -666,12 +695,12 @@ export class FastTracker<
       }
     } else {
       // send offers to random peers
-      let peerIndex = Math.floor(Math.random() * peers.length);
+      let peerIndex = Math.floor(Math.random() * poolSize);
 
       for (let i = 0; i < countOffersToSend; i++) {
         const toPeer = peers[peerIndex];
 
-        if (toPeer === peer) {
+        if (!isPeerCompleted && toPeer === peer) {
           i--; // do one more iteration
         } else {
           this.#sendMessage(
@@ -681,7 +710,7 @@ export class FastTracker<
         }
 
         peerIndex++;
-        if (peerIndex === peers.length) {
+        if (peerIndex === poolSize) {
           peerIndex = 0;
         }
       }
