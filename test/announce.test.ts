@@ -166,7 +166,7 @@ describe("announce", () => {
     ]);
   });
 
-  it("should handle paused announces as periodic announces", () => {
+  it("should handle paused announces as partial-seed announces", () => {
     const sent: [Record<string, unknown>, unknown][] = [];
     const tracker = new FastTracker<{}>(undefined, (json, connection) => {
       sent.push([{ ...json }, connection]);
@@ -219,6 +219,163 @@ describe("announce", () => {
         tracker.processMessage({ ...paused, offers: [] }, partial),
       ).not.to.throw();
       expect(tracker.swarms.get("swarm1")?.peers).to.have.lengthOf(2);
+    } finally {
+      tracker.dispose();
+    }
+  });
+
+  it("keeps the incomplete prefix and peer indices consistent across membership changes", () => {
+    const tracker = new FastTracker<{}>(undefined, () => {});
+    const connections = new Map<string, object>();
+    const announce = (peer_id: string, event: string, left: number) => {
+      let connection = connections.get(peer_id);
+      if (connection === undefined) {
+        connection = {};
+        connections.set(peer_id, connection);
+      }
+      tracker.processMessage({
+        action: "announce",
+        event,
+        info_hash: "swarm",
+        peer_id,
+        left,
+      }, connection);
+    };
+    const check = () => {
+      const swarm = tracker.swarms.get("swarm");
+      expect(swarm).not.to.equal(undefined);
+      const peers = swarm!.peers;
+      expect(
+        peers.slice(0, swarm!.incompleteCount).every((peer) => !peer.isCompleted),
+      ).to.equal(true);
+      expect(
+        peers.slice(swarm!.incompleteCount).every((peer) => peer.isCompleted),
+      ).to.equal(true);
+      peers.forEach((peer, index) => {
+        expect(peer.swarmIndex).to.equal(index);
+      });
+      expect(swarm!.completedCount + swarm!.incompleteCount).to.equal(peers.length);
+    };
+
+    try {
+      for (let i = 0; i < 40; i++) {
+        announce(`peer-${i}`, "started", 1);
+        check();
+      }
+      for (let i = 0; i < 40; i += 3) {
+        announce(`peer-${i}`, "completed", 1);
+        check();
+      }
+      for (let i = 0; i < 40; i += 6) {
+        announce(`peer-${i}`, "paused", 1);
+        check();
+      }
+      for (let i = 1; i < 40; i += 2) {
+        announce(`peer-${i}`, "stopped", 1);
+        check();
+      }
+      for (let i = 40; i < 60; i++) {
+        announce(`peer-${i}`, "started", 1);
+        check();
+      }
+      for (let i = 2; i < 40; i += 4) {
+        announce(`peer-${i}`, "stopped", 1);
+        check();
+      }
+    } finally {
+      tracker.dispose();
+    }
+  });
+
+  it("routes seeder offers only to leechers and keeps paused peers eligible", () => {
+    const sent: [Record<string, unknown>, unknown][] = [];
+    const tracker = new FastTracker<{}>(undefined, (json, connection) => {
+      sent.push([{ ...json }, connection]);
+    });
+    const seedA = {};
+    const seedB = {};
+    const leecher = {};
+    const partial = {};
+
+    try {
+      const announce = (peer_id: string, connection: object, event: string, left: number) =>
+        tracker.processMessage({
+          action: "announce",
+          event,
+          info_hash: "swarm",
+          peer_id,
+          left,
+          numwant: 10,
+          offers: [],
+        }, connection);
+
+      announce("seed-a", seedA, "started", 0);
+      announce("leecher", leecher, "started", 100);
+      announce("partial", partial, "paused", 0);
+      announce("seed-b", seedB, "started", 0);
+      announce("seed-a", seedA, "paused", 0);
+      expect(tracker.swarms.get("swarm")?.completedCount).to.equal(2);
+      sent.length = 0;
+
+      tracker.processMessage({
+        action: "announce",
+        info_hash: "swarm",
+        peer_id: "seed-b",
+        left: 0,
+        numwant: 10,
+        offers: [{ offer: { type: "offer", sdp: "sdp" }, offer_id: "o1" },
+          { offer: { type: "offer", sdp: "sdp" }, offer_id: "o2" }],
+      }, seedB);
+
+      expect(sent.filter(([message]) => message.offer !== undefined).map(([, connection]) => connection)).to.have.members([
+        leecher,
+        partial,
+      ]);
+      expect(sent.filter(([message]) => message.offer !== undefined).every(([message]) => message.peer_id === "seed-b")).to.equal(true);
+
+      sent.length = 0;
+      tracker.processMessage({
+        action: "announce",
+        info_hash: "swarm",
+        peer_id: "leecher",
+        left: 100,
+        numwant: 10,
+        offers: [
+        { offer: { type: "offer", sdp: "sdp" }, offer_id: "o3" },
+        { offer: { type: "offer", sdp: "sdp" }, offer_id: "o4" },
+        { offer: { type: "offer", sdp: "sdp" }, offer_id: "o5" },
+      ],
+      }, leecher);
+      expect(sent.filter(([message]) => message.offer !== undefined).map(([, connection]) => connection)).to.have.members([
+        seedA,
+        seedB,
+        partial,
+      ]);
+
+      sent.length = 0;
+      tracker.processMessage({
+        action: "announce",
+        event: "completed",
+        info_hash: "swarm",
+        peer_id: "leecher",
+        left: 100,
+        numwant: 10,
+        offers: [],
+      }, leecher);
+      tracker.processMessage({
+        action: "announce",
+        info_hash: "swarm",
+        peer_id: "seed-b",
+        left: 0,
+        numwant: 10,
+        offers: [
+          { offer: { type: "offer", sdp: "sdp" }, offer_id: "o6" },
+          { offer: { type: "offer", sdp: "sdp" }, offer_id: "o7" },
+        ],
+      }, seedB);
+      expect(sent.filter(([message]) => message.offer !== undefined).map(([, connection]) => connection)).to.have.members([
+        partial,
+      ]);
     } finally {
       tracker.dispose();
     }
